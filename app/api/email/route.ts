@@ -5,7 +5,7 @@ import { getSimulatedValuation } from '../../lib/valuation';
 
 // For this prototype, we are using the key directly.
 // In production, this MUST be process.env.RESEND_API_KEY
-const resend = new Resend('re_PTAKUdD7_KYk3zhCajbXEjpRhfBPcpBpU');
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 export async function POST(req: NextRequest) {
     try {
