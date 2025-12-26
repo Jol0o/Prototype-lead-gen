@@ -34,9 +34,9 @@ A decoupled architecture with separate frontend (Next.js) and backend (Node.js/E
    │  (RDS)  │      │ (Queue)  │
    └───┬─────┘      └────┬─────┘
        │                 │
-   ┌───▼─────────────────▼───┐
-   │   Resend + CRM          │
-   └─────────────────────────┘
+     ┌───▼─────────────────▼───┐
+     │   SMTP (Nodemailer) + CRM│
+     └─────────────────────────┘
 ```
 
 ---
@@ -48,12 +48,12 @@ A decoupled architecture with separate frontend (Next.js) and backend (Node.js/E
 | **Frontend** | Next.js 16 | UI, SSR, API proxy |
 | **Backend** | Node.js + Express + TypeScript | Business logic, jobs |
 | **Database** | PostgreSQL (AWS RDS) | Persistent storage |
-| **Job Queue** | BullMQ + Redis | Reliable job scheduling |
+| **Job Queue** | BullMQ + Redis (self-hosted) | Reliable job scheduling |
 | **ORM** | Prisma | Type-safe DB access |
-| **Email** | Resend | Transactional emails |
+| **Email** | Nodemailer + SMTP (Gmail App Password) | Transactional emails |
 | **CRM Sync** | Direct API | Real-time integration |
 | **Frontend Host** | Vercel | CDN, edge functions |
-| **Backend Host** | Railway or Render | Docker containers |
+| **Backend Host** | Railway or Render (or AWS EC2) | Docker containers |
 
 ---
 
@@ -95,7 +95,7 @@ velvet-void-backend/
 │   │   └── pricing.controller.ts
 │   ├── services/
 │   │   ├── pricing.service.ts     # External pricing API
-│   │   ├── email.service.ts       # Resend integration
+│   │   ├── email.service.ts       # Nodemailer SMTP integration
 │   │   ├── crm.service.ts         # CRM API client
 │   │   └── vehicle.service.ts     # Business logic
 │   ├── jobs/
@@ -211,7 +211,10 @@ Get price history for a vehicle.
 import { Queue, Worker } from 'bullmq';
 import Redis from 'ioredis';
 
-const connection = new Redis(process.env.REDIS_URL);
+const connection = new Redis(process.env.REDIS_URL!, {
+  maxRetriesPerRequest: null,
+  enableReadyCheck: true,
+});
 
 export const priceUpdateQueue = new Queue('price-updates', { connection });
 export const emailQueue = new Queue('emails', { connection });
@@ -317,8 +320,70 @@ const worker = new Worker('emails', async (job) => {
     priceChange
   });
   
-}, { connection: new Redis(process.env.REDIS_URL) });
+}, { connection: new Redis(process.env.REDIS_URL!) });
 ```
+
+---
+
+## Email (Nodemailer + Gmail App Password)
+
+```typescript
+// src/services/email.service.ts
+import nodemailer from 'nodemailer';
+
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST ?? 'smtp.gmail.com',
+  port: Number(process.env.SMTP_PORT ?? 465),
+  secure: true,
+  auth: {
+    user: process.env.SMTP_USER, // Gmail address
+    pass: process.env.SMTP_PASS, // Gmail App Password (requires 2FA)
+  },
+});
+
+type PriceUpdateEmail = {
+  to: string;
+  oldPrice: number;
+  newPrice: number;
+  priceChange: number;
+};
+
+export const emailService = {
+  async sendPriceUpdateEmail({ to, oldPrice, newPrice, priceChange }: PriceUpdateEmail) {
+    const subject = `Your vehicle price update: $${newPrice.toLocaleString()}`;
+    const html = `
+      <p>Hello,</p>
+      <p>Your vehicle price changed:</p>
+      <ul>
+        <li>Old price: $${oldPrice.toLocaleString()}</li>
+        <li>New price: $${newPrice.toLocaleString()}</li>
+        <li>Change: $${priceChange.toLocaleString()} (${Math.round((priceChange / oldPrice) * 100)}%)</li>
+      </ul>
+      <p>Manage your email frequency in your preferences.</p>
+    `;
+
+    await transporter.sendMail({
+      from: process.env.SMTP_FROM ?? process.env.SMTP_USER,
+      to,
+      subject,
+      html,
+    });
+  },
+};
+```
+
+Environment variables:
+```env
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=465
+SMTP_USER=your-email@gmail.com
+SMTP_PASS=your-app-password
+SMTP_FROM=Your App <your-email@gmail.com>
+```
+
+Notes:
+- Gmail requires 2FA and App Passwords for SMTP; daily limits apply.
+- For higher volume later, migrate to AWS SES.
 
 ---
 
@@ -416,6 +481,39 @@ Deploy as usual with Vercel CLI or GitHub integration.
 
 ---
 
+### Self-hosted Redis (Docker)
+
+```yaml
+# docker-compose.redis.yml
+version: '3.8'
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+volumes:
+  redis-data:
+```
+
+Set environment variables:
+```env
+REDIS_PASSWORD=strongpassword
+REDIS_URL=redis://:strongpassword@localhost:6379
+```
+
+Start Redis on the external server:
+```bash
+docker compose -f docker-compose.redis.yml up -d
+```
+
+Point backend workers and queues to `REDIS_URL`.
+
+---
+
 ## Monitoring & Observability
 
 ### Job Monitoring Dashboard
@@ -455,17 +553,69 @@ Access at: `https://your-backend.com/admin/queues`
 
 ## Cost Estimation (Monthly)
 
+### Base Configuration (Railway/Render)
+
 | Service | Tier | Cost |
 |---------|------|------|
 | **Vercel** | Hobby | $0 |
 | **Railway** | 8GB RAM, 4 vCPU | $20-40 |
 | **AWS RDS Postgres** | db.t3.small | $30 |
-| **Redis Cloud** | 1GB | $10 |
-| **Resend** | 10k emails/mo | $20 |
+| **Redis (self-hosted)** | Docker on EC2 | Included in EC2 cost |
+| **Email (Gmail SMTP)** | App Password | $0 (limits apply) |
 | **Pricing API** | 50k lookups | $50-200 |
-| **Total** | | **$130-300** |
+| **Total** | | **$100-250** |
 
 **Scales** with backend resources and database size.
+
+---
+
+## AWS-Specific Architecture & Cost
+
+### Recommendation (based on use case)
+
+**Start with self-hosted Redis on EC2** for prototype/early production:
+- Best for: <10k jobs/day, <2GB Redis memory, ~99.5% uptime SLO
+- Lower cost, full control, easier to iterate
+
+**Migrate to ElastiCache Multi-AZ** when scaling up:
+- Best for: >50k jobs/day, 99.9%+ uptime requirement, automated failover
+- Higher cost, managed backups/monitoring, multi-AZ HA
+
+### Cost Scenarios (Monthly, us-east-1, approximate)
+
+#### Option A: Self-hosted Redis on EC2
+
+| Service | Tier | Cost |
+|---------|------|------|
+| **Vercel** | Hobby | $0 |
+| **EC2** | t3.medium (backend + Redis) | $35-45 |
+| **EBS** | gp3 50GB | $4-5 |
+| **RDS Postgres** | db.t3.small (Single-AZ) | $30-45 |
+| **Storage** | RDS 20GB | $5 |
+| **SES** | 10k emails/month | $1 |
+| **CloudWatch** | Basic monitoring | $2-5 |
+| **Pricing API** | 50k lookups | $50-200 |
+| **Total** | | **$127-305** |
+
+#### Option B: Managed ElastiCache Multi-AZ
+
+| Service | Tier | Cost |
+|---------|------|------|
+| **Vercel** | Hobby | $0 |
+| **EC2** | t3.small (backend only) | $20-25 |
+| **ElastiCache** | cache.t3.small (Multi-AZ) | $80-180 |
+| **RDS Postgres** | db.t3.small (Single-AZ) | $30-45 |
+| **Storage** | RDS 20GB | $5 |
+| **SES** | 10k emails/month | $1 |
+| **CloudWatch** | Basic monitoring | $2-5 |
+| **Pricing API** | 50k lookups | $50-200 |
+| **Total** | | **$188-461** |
+
+**Notes:**
+- Prices vary by region, instance family, reserved vs on-demand
+- Intra-VPC traffic is free; internet egress billed separately
+- Self-hosted Redis: enable AOF persistence and regular EBS snapshots
+- ElastiCache: includes automated backups, TLS, and multi-AZ failover
 
 ---
 
